@@ -1,0 +1,28 @@
+# Self-contained local runtimes, venvs, downloads, logs, and generated machine configs
+.local/
+config.env
+.mcp.json
+.agents/mcp_config.json
+
+# Binary installers / archives
+*.AppImage
+*.AppImage.zsync
+*.zip
+*.tar.gz
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.venv/
+
+# FreeCAD backups, temporary files, and local CAD models
+*.FCStd1
+*.FCStd2
+*.FCBak
+models/*
+!models/.gitkeep
+
+# OS / Editor noise
+.DS_Store
+*.bak
+*.bak.*
