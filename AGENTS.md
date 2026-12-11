@@ -4,22 +4,54 @@ This repository (`freecadFactory`) automates a self-contained **FreeCAD 26.3** i
 
 ## Local Binaries & Entry Points
 
-- `./.local/bin/freecadcmd` — headless FreeCAD CLI (read-only `.FCStd` inspection, B-rep edge queries, headless tests)
-- `./.local/bin/freecad` — FreeCAD GUI launcher
+- `./.local/bin/freecadcmd` — headless FreeCAD CLI (parametric `0-DoF` model building, DXF/STEP export, read-only `.FCStd` inspection, B-rep edge queries, headless tests). **Always pass a `.py` file with `stdin=subprocess.DEVNULL` (`</dev/null`)** — avoid multiline `-c` without closing stdin, which can drop into the interactive console.
+- `./.local/bin/freecad` — FreeCAD GUI launcher (use `FREECAD_QT_QPA_PLATFORM=offscreen` for headless `TechDrawGui` PDF export; note `$QT_QPA_PLATFORM` is ignored by FreeCAD AppImages).
 - `./.local/bin/freecad-robust-mcp` — paired MCP stdio server CLI
 - `tools/fc_mcp.py` — reusable stdlib-only Python helper (`FreeCADMCP`, `offset_sketch`, `close_sketch_loop`, `save_screenshot`, `list_edges`)
+- `tools/fc_techdraw.py` — generic ISO 5457 / ISO 129-1 TechDraw auto-drawing & vector PDF generator (reads named Sketcher constraints, checks for closed dimension chains, supports flat plates, revolved shafts, end views, and hatched section cuts)
+- `docs/DRAWING_STANDARDS.md` — official ISO 128 / ISO 129-1 / ISO 2768 / GOST 2.307 drawing & dimensioning standards for this repository
 
-## Choosing Between Python-over-MCP vs Direct MCP Tool Calls
+## Parametric CAD + Native TechDraw Workflow (Default for Production Parts)
 
-1. **Multi-step CAD modeling & assemblies (4+ operations) — Prefer Python driving the paired MCP server via `tools/fc_mcp.py`:**
-   - Batching typed MCP calls in a single Python script runs in **~1–2 seconds** in one turn instead of dozens of LLM round-trips.
-   - Keeps dimensions parameterized, reproducible, and trivial to iterate on when the user asks for changes.
-   - Uses typed `freecad-robust-mcp` tools and `.mcp.json` pairing (`FREECAD_ALLOW_UNSAFE_CODE` stays `false`).
-2. **Quick inspections & single tweaks (1–3 calls) — Use native MCP tool calls on server `freecad`:**
-   - Ideal for `get_connection_status`, `list_documents`, `inspect_object`, `validate_document`, `set_view_angle`, `fit_all`, `get_screenshot`, or changing a single color/visibility.
-3. **Check bridge health first:** Verify `get_connection_status` (or port `127.0.0.1:9876`) before modeling.
+Whenever creating a real manufacturable part (flat laser-cut plates, brackets, turned shafts, machined blocks), use the **single-source-of-truth parametric pipeline**:
+
+1. **`Params` Spreadsheet (`Spreadsheet::Sheet`) + `0-DoF` Fully Constrained Sketches:**
+   - Store all primary dimensions and derived formulas in a `Spreadsheet::Sheet` named `Params` with explicit aliases (e.g. `TotalLength`, `Thickness`, `HoleDia`, `HolePitchX`).
+   - Build every sketch to **exact `0 DoF`** (`sk.solve() == 0`, `sk.DoF == 0`, `sk.FullyConstrained == True`, zero redundant/conflicting constraints) using `Sketcher` constraints bound via live expressions (`sk.setExpression(f"Constraints[{idx}]", "Params.<Alias>")`) and pad/groove lengths bound to `Params`.
+   - Because `freecad-robust-mcp` keeps `FREECAD_ALLOW_UNSAFE_CODE=false` and does not expose `renameConstraint` / `Constraints[N]` expressions or `TechDraw`, build parametric `.FCStd` + DXF/STEP files via `./.local/bin/freecadcmd` inside `models/<part>/build_<part>.py`, then reload the saved `.FCStd` into the live FreeCAD GUI via MCP (`open_document`) for visual inspection.
+   - Changing any cell in `Params` inside FreeCAD GUI automatically updates the Sketch, 3D Body, and live TechDraw dimensions.
+2. **Name Sketcher Constraints for Automatic TechDraw Drawings (`tools/fc_techdraw.py`):**
+   - Every **named** dimensional constraint (`DistanceX`, `DistanceY`, `Distance`, `Radius`, `Diameter`) becomes a native `TechDraw::DrawViewDimension` on the drawing sheet automatically:
+     - `_HelperName` (leading underscore) — solver-only, hidden from drawing
+     - `ref_Name` or driven (`sk.setDriving(idx, False)`) — formatted as `(value)` per ISO 129-1 / GOST 2.307 and excluded from closed-loop checks
+     - `dia_Name` (or radial `DistanceY` anchored to a `PartDesign::Revolution` / `Groove` axis) — automatically mirrored across the shaft centerline to full `Ø` silhouette diameter
+     - `6x_HoleDia`, `4x_SlotR`, `8x_OuterR` — quantity prefix rendered as `6x Ø7`, `4x R4.5`, `8x R5`
+     - `__top` / `__bot` / `__left` / `__right` / `__in` — optional side placement hint
+     - `__vEnd` / `__vSecA` / `__vSecB` — route internal feature dimensions (bores, counterbores, cross-holes) onto the End View or Section Cut instead of hidden lines
+   - Follow [docs/DRAWING_STANDARDS.md](docs/DRAWING_STANDARDS.md): **no closed dimension chains** (leave one link open or mark it `ref_`), never dimension to hidden lines (use `--section`), include ISO 2768-mK general tolerances and edge/roughness notes.
+   - Always run `tools/fc_techdraw.py` with **`--strict-iso`** and visually inspect the exported PDF via `read_file`.
+
+```bash
+# Flat laser-cut plate (single Top view, strict ISO non-closed loop check):
+python3 tools/fc_techdraw.py models/<part>/<Part>.FCStd --pdf models/<part>/<Part>_drawing.pdf --strict-iso
+
+# Turned stepped shaft (Main + End View + longitudinal Section A-A + transverse Section B-B):
+python3 tools/fc_techdraw.py models/<shaft>/<Shaft>.FCStd --pdf models/<shaft>/<Shaft>_drawing.pdf \
+  --direction 0,0,1 --end-view 1,0,0 \
+  --section "A:0,-1,0:60,0,0" --section "B:1,0,0:50,0,0" --strict-iso
+```
+
+## Choosing Between `freecadcmd` Parametric Scripts, Python-over-MCP, and Direct MCP Tool Calls
+
+1. **Production parts needing `0-DoF` named sketches, `Params` expressions, DXF, or TechDraw PDF — Use a self-contained `models/<part>/build_<part>.py`:**
+   - Runs `./.local/bin/freecadcmd` to create `Params` + `0-DoF` Sketches + 3D Body + STEP/DXF, invokes `tools/fc_techdraw.py` to add the native editable `DrawingPage` + vector PDF, and reloads the `.FCStd` in the live FreeCAD GUI via `tools/fc_mcp.py`.
+2. **Quick multi-step prototypes & assemblies without TechDraw — Python driving the paired MCP server via `tools/fc_mcp.py`:**
+   - Batching typed MCP calls in a single Python script runs in **~1–2 seconds** using typed `freecad-robust-mcp` tools (`FREECAD_ALLOW_UNSAFE_CODE` stays `false`).
+3. **Quick inspections & single tweaks (1–3 calls) — Use native MCP tool calls on server `freecad`:**
+   - Ideal for `get_connection_status`, `list_documents`, `inspect_object`, `validate_document`, `set_view_angle`, `fit_all`, `get_screenshot`, `open_document`, or changing a single color/visibility.
+4. **Check bridge health first:** Verify `get_connection_status` (or port `127.0.0.1:9876`) before GUI/MCP operations.
    - If not running, ask the user to start FreeCAD with `make launch-mcp` (GUI + auto-bridge) or `make headless-bridge` (headless console).
-4. **Specialized MCP workflows (CAM, advanced booleans):** Read the MCP resource `freecad://best-practices` (e.g., via your client's MCP resource reader) on demand. Note that upstream MCP prompts assume `execute_python`/`safe_execute` are enabled, whereas this repo keeps them disabled.
+5. **Specialized MCP workflows (CAM, advanced booleans):** Read the MCP resource `freecad://best-practices` on demand. Note that upstream MCP prompts assume `execute_python`/`safe_execute` are enabled, whereas this repo keeps them disabled.
 
 ## Minimal Python-over-MCP Example
 
@@ -76,9 +108,16 @@ with FreeCADMCP() as fc:
   3. In GUI mode (`gui_available: true`), capture `get_screenshot` for `Isometric` plus key orthographic views (`Front`, `Left`, `Right`, `Top`, and an exploded view for multi-part enclosures) and visually inspect them before exporting.
 - **External hardware & 2D drawings:** For enclosures around commercial boards/components, prefer official manufacturer CAD/PCB files (`.kicad_pcb`, `.dxf`, `.step`) over web text summaries (which frequently mix up button/connector placement across board revisions). When a minor dimension is omitted from a 2D drawing, calibrate transparently or state the assumption clearly.
 
+- **TechDraw scripting gotchas (FreeCAD 26.3):**
+  - Always set `page.Scale` on the `DrawPage` and keep `ScaleType = "Page"` on views and dimensions so extension lines and view geometry share the exact same scale.
+  - Always set `view.X` / `view.Y` and `dim.X` / `dim.Y` **after** `page.addView(...)` (`addView` resets new views to page center).
+  - In GUI offscreen mode (`FREECAD_QT_QPA_PLATFORM=offscreen ./.local/bin/freecad script.py`), FreeCAD runs scripts with `__name__ != "__main__"`, executes HLR asynchronously (pump `Gui.updateGui()` until `len(view.getVisibleEdges()) > 0`), and swallows `stdout` (write results to a temp file and exit with `os._exit(0)`).
+  - Add cosmetic centerlines **after** binding `DrawViewDimension` references so dimensions bind to real parametric edges/vertices rather than static cosmetic lines.
+
 ## Repository Layout & Hygiene
 
-- **`models/`** — Local-only (gitignored except `.gitkeep`). Save parametric CAD builder scripts (`models/<part>/build_<part>.py`) and exported CAD artifacts (`.FCStd`, `.step`, `.stl`, `.3mf`) here. Keep throwaway scripts in `/tmp/`.
+- **`docs/`** — Engineering references and repository conventions (including [docs/DRAWING_STANDARDS.md](docs/DRAWING_STANDARDS.md)).
+- **`models/`** — Local-only (gitignored except `.gitkeep`). Save parametric CAD builder scripts (`models/<part>/build_<part>.py`) and exported CAD artifacts (`.FCStd`, `.step`, `.dxf`, `.pdf`, `.stl`, `.3mf`) here. Keep throwaway scripts in `/tmp/`.
 - **`scripts/`** — Installation, configuration, launcher, and diagnostics (`make install`, `make configure`, `make configure-antigravity`, `make doctor`). All generated MCP configs come from `make configure` / `make configure-antigravity` — never hand-edit generated config files.
-- **`tools/`** — Reusable MCP helper (`fc_mcp.py`), repo verification utilities (`smoke_test_headless.py`, `verify_mcp_e2e.py`), and reusable FreeCAD macros (`tools/macros/`).
+- **`tools/`** — Reusable MCP helper (`fc_mcp.py`), generic TechDraw ISO drawing & PDF generator (`fc_techdraw.py`), repo verification utilities (`smoke_test_headless.py`, `verify_mcp_e2e.py`), and reusable FreeCAD macros (`tools/macros/`).
 - **Never commit** `.local/`, `config.env`, `.mcp.json`, `.agents/mcp_config.json`, `models/*` (other than `.gitkeep`), or large binary archives.
